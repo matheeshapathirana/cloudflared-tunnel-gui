@@ -315,6 +315,14 @@ export class LocalConfigStore {
       )
     }
 
+    const configPath = path.join(this.configDir, `${name}.yml`)
+    if (fs.lstatSync(configPath, { throwIfNoEntry: false })) {
+      throw new AppErrorException(
+        'VALIDATION',
+        `Config already exists: ${configPath}. Choose another name.`
+      )
+    }
+
     const binStatus = await this.deps.binaryManager.status()
     if (!binStatus.found) {
       throw new AppErrorException('BINARY_NOT_FOUND', 'cloudflared binary not found')
@@ -333,10 +341,19 @@ export class LocalConfigStore {
 
     const cfTunnelId = match[1]
     const credentialsPath = path.join(this.configDir, `${cfTunnelId}.json`)
-    const configPath = path.join(this.configDir, `${name}.yml`)
 
     const initialYaml = `tunnel: ${cfTunnelId}\ncredentials-file: ${credentialsPath}\n\ningress:\n  - service: http_status:404\n`
-    await atomicWrite(configPath, initialYaml)
+    try {
+      await fs.promises.writeFile(configPath, initialYaml, { flag: 'wx' })
+    } catch (err) {
+      throw new AppErrorException(
+        'INTERNAL',
+        `Cloudflare created tunnel ${cfTunnelId}, but could not write ${configPath} ` +
+          `(${(err as NodeJS.ErrnoException).code ?? 'write failed'}). ` +
+          `Create a new YAML file using this ID and credentials-file: ${credentialsPath}, ` +
+          `or run "cloudflared tunnel delete ${cfTunnelId}" before retrying.`
+      )
+    }
 
     return {
       id: crypto.randomUUID(),

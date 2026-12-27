@@ -1671,10 +1671,190 @@ describe('registerCommands', () => {
       })
     })
 
+    describe.each([
+      ['remote.delete', sampleRemoteTunnel],
+      ['local.delete', sampleLocalTunnel]
+    ] as const)('%s DNS cleanup', (command, tunnel) => {
+      const input = { tunnelId: tunnel.id }
+      const record = {
+        id: 'planned',
+        type: 'CNAME',
+        name: 'app.example.com',
+        content: `${tunnel.cfTunnelId}.cfargotunnel.com`,
+        proxied: true
+      }
+
+      it.each([
+        ['listZones', /zones.*zone.*read/i],
+        ['listDnsRecords', /example\.com.*DNS.*read/i]
+      ] as const)(
+        'keeps the connector running if %s fails during planning',
+        async (method, message) => {
+          const {
+            router,
+            mockServiceManager,
+            mockSupervisor,
+            mockCloudflareApi: api,
+            mockLocalConfigStore: local,
+            mockRegistry
+          } = setup()
+          mockServiceManager.listServices.mockResolvedValue([])
+          vi.mocked(api[method]!).mockRejectedValue(new AppErrorException('UNAUTHORIZED', 'Denied'))
+
+          const result = await router.dispatch(command, input)
+          expect(mockSupervisor.stop).not.toHaveBeenCalled()
+          expect(api.deleteTunnel).not.toHaveBeenCalled()
+          expect(api.deleteDnsRecord).not.toHaveBeenCalled()
+          expect(local.deleteTunnelViaCli).not.toHaveBeenCalled()
+          expect(local.deleteLocalFiles).not.toHaveBeenCalled()
+          expect(mockRegistry.remove).not.toHaveBeenCalled()
+          expect(result).toMatchObject({
+            ok: false,
+            error: { code: 'UNAUTHORIZED', message: expect.stringMatching(message) }
+          })
+        }
+      )
+
+      it('rechecks the planned ID, type and target after deletion', async () => {
+        const { router, mockServiceManager, mockCloudflareApi: api } = setup()
+        mockServiceManager.listServices.mockResolvedValue([])
+        const changed = { ...record, id: 'changed' }
+        const other = { ...record, id: 'other', type: 'TXT' }
+        vi.mocked(api.listDnsRecords!)
+          .mockResolvedValueOnce([record, changed, other])
+          .mockResolvedValue([
+            { ...record, id: 'replacement' },
+            { ...changed, content: 'elsewhere.example.com' },
+            { ...other, type: 'CNAME' }
+          ])
+        expect(await router.dispatch(command, input)).toEqual({ ok: true, data: undefined })
+        expect(api.listDnsRecords).toHaveBeenCalledTimes(3)
+        expect(api.deleteDnsRecord).not.toHaveBeenCalled()
+      })
+
+      it('retains the entry and retries only outstanding DNS in the original account', async () => {
+        const {
+          router,
+          mockServiceManager,
+          mockRegistry,
+          mockSecretStore,
+          mockStore,
+          mockLocalConfigStore,
+          mockCloudflareApi: api
+        } = setup()
+        mockServiceManager.listServices.mockResolvedValue([])
+        const second = { ...record, id: 'second', name: 'second.example.com' }
+        vi.mocked(api.listDnsRecords!).mockResolvedValue([record, second])
+        const remove = vi.mocked(api.deleteDnsRecord!)
+        remove.mockRejectedValueOnce(new Error('DNS unavailable'))
+
+        expect(await router.dispatch(command, input)).toMatchObject({
+          ok: false,
+          error: { message: expect.stringMatching(/deleted.*DNS.*app\.example\.com.*retry/i) }
+        })
+        expect(remove.mock.calls.map((call) => call[2])).toEqual(['planned', 'second'])
+        expect(mockRegistry.remove).not.toHaveBeenCalled()
+        expect(mockLocalConfigStore.deleteLocalFiles).not.toHaveBeenCalled()
+
+        vi.mocked(mockSecretStore.getToken!).mockResolvedValueOnce(null)
+        expect(await router.dispatch(command, input)).toMatchObject({ ok: false })
+        vi.mocked(mockStore.get!).mockReturnValueOnce({
+          ...sampleState,
+          account: { accountId: 'other', accountName: 'Other' }
+        })
+        expect(await router.dispatch(command, input)).toMatchObject({ ok: false })
+        expect(mockLocalConfigStore.deleteTunnelViaCli).not.toHaveBeenCalled()
+        expect(remove).toHaveBeenCalledTimes(2)
+
+        expect(await router.dispatch(command, input)).toEqual({ ok: true, data: undefined })
+        expect(api.deleteTunnel).toHaveBeenCalledTimes(1)
+        expect(api.listZones).toHaveBeenCalledTimes(1)
+        expect(api.listDnsRecords).toHaveBeenLastCalledWith('mock-token', 'zone-1', record.name)
+        expect(remove.mock.calls.map((call) => call[2])).toEqual(['planned', 'second', 'planned'])
+        expect(mockRegistry.remove).toHaveBeenCalledWith(tunnel.id)
+      })
+
+      it('rejects overlapping deletes of the same tunnel', async () => {
+        const { router, mockServiceManager, mockCloudflareApi: api } = setup()
+        mockServiceManager.listServices.mockResolvedValue([])
+        const results = await Promise.all([
+          router.dispatch(command, input),
+          router.dispatch(command, input)
+        ])
+        expect(api.deleteTunnel).toHaveBeenCalledTimes(1)
+        expect(results).toMatchObject([{ ok: true }, { ok: false }])
+      })
+
+      it('rechecks failed reads on retry and leaves a repointed record alone', async () => {
+        const { router, mockServiceManager, mockRegistry, mockCloudflareApi: api } = setup()
+        mockServiceManager.listServices.mockResolvedValue([])
+        const list = vi.mocked(api.listDnsRecords!)
+        list
+          .mockResolvedValueOnce([record])
+          .mockRejectedValueOnce(new Error('Read failed'))
+          .mockResolvedValueOnce([{ ...record, content: 'new.example.com' }])
+        expect(await router.dispatch(command, input)).toMatchObject({ ok: false })
+        expect(mockRegistry.remove).not.toHaveBeenCalled()
+        expect(await router.dispatch(command, input)).toEqual({ ok: true, data: undefined })
+        expect(list.mock.invocationCallOrder[1]).toBeGreaterThan(
+          vi.mocked(api.deleteTunnel!).mock.invocationCallOrder[0]
+        )
+        expect(list).toHaveBeenCalledTimes(3)
+        expect(api.deleteTunnel).toHaveBeenCalledTimes(1)
+        expect(api.deleteDnsRecord).not.toHaveBeenCalled()
+      })
+
+      it('plans DNS but writes nothing if an active connector blocks deletion', async () => {
+        const { router, mockServiceManager, mockRegistry, mockCloudflareApi: api } = setup()
+        mockServiceManager.listServices.mockResolvedValue([])
+        vi.mocked(api.listDnsRecords!).mockResolvedValue([record])
+        vi.mocked(api.deleteTunnel!).mockRejectedValue(
+          new AppErrorException('INTERNAL', 'Active connector')
+        )
+        expect(await router.dispatch(command, input)).toMatchObject({
+          ok: false,
+          error: { message: 'Active connector' }
+        })
+        expect(api.listDnsRecords).toHaveBeenCalledBefore(vi.mocked(api.deleteTunnel!))
+        expect(api.deleteDnsRecord).not.toHaveBeenCalled()
+        expect(mockRegistry.remove).not.toHaveBeenCalled()
+      })
+    })
+
     describe('local.delete', () => {
       const localTunnelId = sampleLocalTunnel.id
 
-      it('deletes in Cloudflare first (DNS, then the tunnel), then local files, then the list entry', async () => {
+      it.each([true, false])(
+        'resumes failed file and registry cleanup (API connected %s)',
+        async (connected) => {
+          const {
+            router,
+            mockSupervisor,
+            mockRegistry,
+            mockLocalConfigStore: local,
+            mockCloudflareApi: api
+          } = setup({ secretStore: { getToken: async () => (connected ? 'mock-token' : null) } })
+          vi.mocked(local.deleteLocalFiles!).mockRejectedValueOnce(new Error('File locked'))
+          vi.mocked(mockRegistry.remove!).mockRejectedValueOnce(new Error('Store busy'))
+          const input = { tunnelId: localTunnelId }
+          for (const stage of ['files', 'registry']) {
+            expect(await router.dispatch('local.delete', input)).toMatchObject({
+              ok: false,
+              error: { message: expect.stringMatching(new RegExp(`deleted.*${stage}.*retry`, 'i')) }
+            })
+          }
+          expect(await router.dispatch('local.delete', input)).toEqual({
+            ok: true,
+            data: undefined
+          })
+          expect(api.deleteTunnel).toHaveBeenCalledTimes(connected ? 1 : 0)
+          expect(mockSupervisor.stop).toHaveBeenCalledOnce()
+          expect(local.deleteTunnelViaCli).toHaveBeenCalledTimes(connected ? 0 : 1)
+          expect(local.deleteLocalFiles).toHaveBeenCalledTimes(2)
+        }
+      )
+
+      it('deletes the tunnel before DNS, then local files and the list entry', async () => {
         const order: string[] = []
         const { router, mockCloudflareApi, mockLocalConfigStore, mockRegistry, mockSupervisor } =
           setup({
@@ -1723,7 +1903,7 @@ describe('registerCommands', () => {
           sampleLocalTunnel.cfTunnelId
         )
         // only the record that points at this tunnel is removed
-        expect(order).toEqual(['dns:rec-local', 'tunnel', 'files', 'registry'])
+        expect(order).toEqual(['tunnel', 'dns:rec-local', 'files', 'registry'])
         expect(mockLocalConfigStore.deleteTunnelViaCli).not.toHaveBeenCalled()
       })
 

@@ -155,6 +155,65 @@ ingress:
     await expect(store.restoreBackup(configFile, ownBackup)).resolves.toBeUndefined()
   })
 
+  describe('creating a local tunnel', () => {
+    const id = '123e4567-e89b-12d3-a456-426614174000'
+    const success = { stdout: `Created tunnel config with id ${id}`, stderr: '' }
+    const execFile = vi.fn(async () => success)
+    const original = Buffer.from('tunnel: existing\r\n')
+    let config: string
+
+    beforeEach(async () => {
+      config = path.join(tmpDir, 'config.yml')
+      await fs.promises.writeFile(path.join(tmpDir, 'cert.pem'), '')
+      execFile.mockClear()
+      vi.mocked(mockBinary.status).mockResolvedValue({
+        found: true,
+        path: 'cloudflared',
+        source: 'path',
+        version: '2026.10.0',
+        overrideInvalid: false
+      })
+      store = new LocalConfigStore({
+        binaryManager: mockBinary,
+        defaultConfigDir: tmpDir,
+        execFile
+      })
+    })
+
+    it('preserves an existing config and skips the CLI', async () => {
+      await fs.promises.writeFile(config, original)
+      await expect(store.createTunnel('config')).rejects.toMatchObject({
+        code: 'VALIDATION',
+        message: expect.stringContaining('config.yml')
+      })
+      expect(execFile).not.toHaveBeenCalled()
+      expect(await fs.promises.readFile(config)).toEqual(original)
+    })
+
+    it('preserves a config that appears during CLI creation', async () => {
+      execFile.mockImplementationOnce(async () => {
+        await fs.promises.writeFile(config, original)
+        return success
+      })
+      await expect(store.createTunnel('config')).rejects.toThrow(`cloudflared tunnel delete ${id}`)
+      expect(await fs.promises.readFile(config)).toEqual(original)
+    })
+
+    it('reports the created ID and recovery steps when the config cannot be written', async () => {
+      execFile.mockImplementationOnce(async () => {
+        await fs.promises.unlink(path.join(tmpDir, 'cert.pem'))
+        await fs.promises.rmdir(tmpDir)
+        return success
+      })
+      await expect(store.createTunnel('config')).rejects.toMatchObject({
+        code: 'INTERNAL',
+        message: expect.stringMatching(
+          new RegExp(`created.*${id}.*config\\.yml.*cloudflared tunnel delete ${id}`, 'i')
+        )
+      })
+    })
+  })
+
   describe('deleting a local tunnel', () => {
     const tunnelId = '123e4567-e89b-12d3-a456-426614174000'
     const otherId = '223e4567-e89b-12d3-a456-426614174111'

@@ -51,6 +51,7 @@ interface RequestOptions {
 }
 
 interface CfEnvelope<T> {
+  result_info?: { total_pages?: number }
   success?: boolean
   errors?: Array<{ code?: number; message: string }>
   messages?: Array<{ code?: number; message: string }>
@@ -68,6 +69,15 @@ export class CloudflareApi implements ICloudflareApi {
     endpoint: string,
     options: RequestOptions = {}
   ): Promise<T> {
+    const envelope = await this.requestEnvelope<T>(token, endpoint, options)
+    return envelope.result !== undefined ? envelope.result : (envelope as T)
+  }
+
+  private async requestEnvelope<T>(
+    token: string,
+    endpoint: string,
+    options: RequestOptions = {}
+  ): Promise<CfEnvelope<T>> {
     const url = `${this.baseUrl}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
@@ -131,11 +141,11 @@ export class CloudflareApi implements ICloudflareApi {
       throw new AppErrorException('INTERNAL', errorMsg)
     }
 
-    if (envelope && envelope.result !== undefined) {
-      return envelope.result
+    if (options.method === 'DELETE' && (response.status === 202 || envelope?.success !== true)) {
+      throw new AppErrorException('INTERNAL', 'Cloudflare did not confirm deletion')
     }
 
-    return (envelope ?? ({} as unknown)) as T
+    return envelope ?? {}
   }
 
   async verifyToken(token: string): Promise<{ valid: boolean; id?: string; error?: string }> {
@@ -250,6 +260,21 @@ export class CloudflareApi implements ICloudflareApi {
     return [...byId.values()]
   }
 
+  private async requestList<T>(token: string, endpoint: string): Promise<T[]> {
+    const items: T[] = []
+    let totalPages = 1
+    for (let page = 1; page <= totalPages; page++) {
+      const path = page === 1 ? endpoint : `${endpoint}&page=${page}`
+      const { result, result_info } = await this.requestEnvelope<T[]>(token, path)
+      if (!Array.isArray(result)) {
+        throw new AppErrorException('INTERNAL', 'Expected a list from Cloudflare')
+      }
+      items.push(...result)
+      if (page === 1) totalPages = result_info?.total_pages ?? 1
+    }
+    return items
+  }
+
   async listZones(
     token: string,
     accountId: string
@@ -259,11 +284,10 @@ export class CloudflareApi implements ICloudflareApi {
       name: string
       status: string
     }
-    const result = await this.request<ZoneResult[]>(
+    const result = await this.requestList<ZoneResult>(
       token,
       `/zones?account.id=${encodeURIComponent(accountId)}&status=active&per_page=50`
     )
-    if (!Array.isArray(result)) return []
     return result.map((z) => ({
       id: z.id,
       name: z.name,
@@ -423,12 +447,11 @@ export class CloudflareApi implements ICloudflareApi {
     }
 
     const query = name ? `&name=${encodeURIComponent(name)}` : ''
-    const result = await this.request<DnsRecordResult[]>(
+    const result = await this.requestList<DnsRecordResult>(
       token,
       `/zones/${encodeURIComponent(zoneId)}/dns_records?type=CNAME${query}`
     )
 
-    if (!Array.isArray(result)) return []
     return result.map((r) => ({
       id: r.id,
       name: r.name,

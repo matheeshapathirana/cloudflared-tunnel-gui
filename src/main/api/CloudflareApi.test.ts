@@ -24,6 +24,21 @@ describe('CloudflareApi', () => {
   const zoneId = 'zone-456'
   const tunnelId = 'tun-789'
 
+  describe.each(['deleteTunnel', 'deleteDnsRecord'] as const)('%s confirmation', (method) => {
+    it('rejects pending HTTP 202 even with explicit success', async () => {
+      const api = new CloudflareApi(async () => jsonResponse({ success: true }, 202))
+      await expect(api[method](token, 'parent', 'id')).rejects.toMatchObject({ code: 'INTERNAL' })
+    })
+
+    it.each(['', 'invalid', '{}', '{"success":"true"}', '{"success":false}'])(
+      'rejects HTTP 200 without explicit success (%s)',
+      async (body) => {
+        const api = new CloudflareApi(async () => textResponse(body))
+        await expect(api[method](token, 'parent', 'id')).rejects.toMatchObject({ code: 'INTERNAL' })
+      }
+    )
+  })
+
   describe('verifyToken', () => {
     it('returns valid true and id when token is verified successfully', async () => {
       const mockFetch = vi.fn().mockResolvedValue(
@@ -99,6 +114,38 @@ describe('CloudflareApi', () => {
       const api = new CloudflareApi(mockFetch as unknown as typeof fetch)
       await expect(api.verifyToken(token)).rejects.toThrow('Internal Server Error')
     })
+  })
+
+  describe.each(['listZones', 'listDnsRecords'] as const)('%s', (method) => {
+    it('rejects a non-array result', async () => {
+      const api = new CloudflareApi(async () => jsonResponse({ success: true, result: {} }))
+      await expect(api[method](token, 'parent')).rejects.toMatchObject({ code: 'INTERNAL' })
+    })
+  })
+
+  it.each([
+    ['listZones', '/zones?account.id=parent&status=active&per_page=50'],
+    ['listDnsRecords', '/zones/parent/dns_records?type=CNAME&name=app.example.com']
+  ] as const)('%s includes all advertised pages and preserves filters', async (method, path) => {
+    const mockFetch = vi.fn<typeof fetch>()
+    for (const id of ['a', 'b', 'c']) {
+      mockFetch.mockResolvedValueOnce(
+        jsonResponse({ success: true, result: [{ id }], result_info: { total_pages: 3 } })
+      )
+    }
+    const api = new CloudflareApi(mockFetch)
+    const items =
+      method === 'listZones'
+        ? await api.listZones(token, 'parent')
+        : await api.listDnsRecords(token, 'parent', 'app.example.com')
+
+    expect(items.map((item) => item.id)).toEqual(['a', 'b', 'c'])
+    const url = `https://api.cloudflare.com/client/v4${path}`
+    expect(mockFetch.mock.calls.map(([input]) => input)).toEqual([
+      url,
+      `${url}&page=2`,
+      `${url}&page=3`
+    ])
   })
 
   describe('listAccounts & listZones', () => {

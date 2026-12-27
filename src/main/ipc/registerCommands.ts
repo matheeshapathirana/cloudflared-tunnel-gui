@@ -659,99 +659,142 @@ export function registerCommands(router: IpcRouter, deps: RegisterCommandsDeps):
     }
   }
 
-  // Deletes the DNS CNAME records, in every zone, that point at this tunnel (best effort).
-  const removeDnsRecordsPointingAt = async (
-    token: string,
-    accountId: string,
-    cfTunnelId: string
-  ): Promise<void> => {
-    if (!deps.cloudflareApi) return
-    const target = `${cfTunnelId}.cfargotunnel.com`
+  type DnsTask = { zoneId: string; id: string; name: string }
+  type Cleanup = { accountId?: string; records: Set<DnsTask>; files: boolean }
+  const pending = new Map<string, Cleanup>()
+  const deleting = new Set<string>()
+
+  const deleteTunnel = async (id: string, kind: 'remote' | 'local'): Promise<void> => {
+    const tunnel = deps.registry.get(id)
+    const { cfTunnelId } = tunnel
+    if (tunnel.kind !== kind || !cfTunnelId) {
+      throw new AppErrorException('VALIDATION', `Tunnel is not a ${kind} tunnel`)
+    }
+    if (deleting.has(cfTunnelId)) {
+      throw new AppErrorException('VALIDATION', 'Tunnel deletion already in progress')
+    }
+    deleting.add(cfTunnelId)
     try {
-      const zones = await deps.cloudflareApi.listZones(token, accountId)
-      for (const zone of zones) {
-        try {
-          const records = await deps.cloudflareApi.listDnsRecords(token, zone.id)
-          for (const record of records) {
-            if (record.content === target) {
-              await deps.cloudflareApi.deleteDnsRecord(token, zone.id, record.id)
-            }
-          }
-        } catch {
-          // Ignore zone-level errors
-        }
-      }
-    } catch {
-      // Ignore zone listing errors
+      await performDelete(tunnel, cfTunnelId)
+    } finally {
+      deleting.delete(cfTunnelId)
     }
   }
 
-  router.register('remote.delete', async (input) => {
-    const tunnel = deps.registry.get(input.tunnelId)
-    if (tunnel.kind !== 'remote' || !tunnel.cfTunnelId) {
-      throw new AppErrorException('VALIDATION', 'Tunnel is not a remote tunnel')
-    }
+  const performDelete = async (tunnel: Tunnel, cfTunnelId: string): Promise<void> => {
+    const { id, kind } = tunnel
     await assertNotRunByService(tunnel)
-
-    if (deps.supervisor) {
-      const status = deps.supervisor.getStatus(tunnel.id)
-      if (status.state !== 'stopped') {
-        await deps.supervisor.stop(tunnel.id)
+    const stopConnector = async (): Promise<void> => {
+      if (deps.supervisor && deps.supervisor.getStatus(id).state !== 'stopped') {
+        await deps.supervisor.stop(id)
       }
     }
 
-    if (!deps.secretStore || !deps.cloudflareApi) {
+    const api = deps.cloudflareApi
+    const token = await deps.secretStore?.getToken()
+    const accountId = deps.store.get().account?.accountId
+    let cleanup = pending.get(cfTunnelId)
+    if (cleanup?.accountId && (!api || !token || accountId !== cleanup.accountId)) {
+      throw new AppErrorException(
+        'UNAUTHORIZED',
+        'Tunnel deleted. Reconnect the original Cloudflare account and retry Delete to finish cleanup.'
+      )
+    }
+    if (api && token && accountId && (!cleanup || cleanup.accountId)) {
+      const target = `${cfTunnelId}.cfargotunnel.com`
+      if (!cleanup) {
+        const records = new Set<DnsTask>()
+        const readFailed = (err: unknown, message: string): never => {
+          const code = err instanceof AppErrorException ? err.code : 'INTERNAL'
+          throw new AppErrorException(code, message)
+        }
+        const zones = await api
+          .listZones(token, accountId)
+          .catch((err) =>
+            readFailed(err, 'Could not list zones. Check Zone Read permission and retry Delete.')
+          )
+        for (const zone of zones) {
+          const dns = await api
+            .listDnsRecords(token, zone.id)
+            .catch((err) =>
+              readFailed(
+                err,
+                `Could not list DNS records for ${zone.name}. Check DNS Read permission and retry Delete.`
+              )
+            )
+          for (const record of dns) {
+            if (record.type === 'CNAME' && record.content === target) {
+              records.add({ zoneId: zone.id, id: record.id, name: record.name })
+            }
+          }
+        }
+        await stopConnector()
+        try {
+          await api.deleteTunnel(token, accountId, cfTunnelId)
+        } catch (err) {
+          if (kind !== 'local' || !(err instanceof AppErrorException && err.code === 'NOT_FOUND')) {
+            throw err
+          }
+          // A missing local tunnel permits local removal only.
+          records.clear()
+        }
+        cleanup = { accountId, records, files: kind === 'local' }
+        pending.set(cfTunnelId, cleanup)
+      }
+
+      for (const record of cleanup.records) {
+        try {
+          const current = await api.listDnsRecords(token, record.zoneId, record.name)
+          if (
+            current.some((r) => r.id === record.id && r.type === 'CNAME' && r.content === target)
+          ) {
+            await api.deleteDnsRecord(token, record.zoneId, record.id)
+          }
+          cleanup.records.delete(record)
+        } catch {
+          // Keep failed reads and writes for retry while finishing independent records.
+        }
+      }
+      if (cleanup.records.size) {
+        const names = Array.from(cleanup.records, (r) => r.name).join(', ')
+        throw new AppErrorException(
+          'INTERNAL',
+          `Tunnel deleted. DNS cleanup failed for ${names}. Check DNS permissions and retry Delete.`
+        )
+      }
+    } else if (kind === 'local' && deps.localConfigStore) {
+      if (!cleanup) {
+        await stopConnector()
+        await deps.localConfigStore.deleteTunnelViaCli(cfTunnelId)
+        cleanup = { records: new Set(), files: true }
+        pending.set(cfTunnelId, cleanup)
+      }
+    } else if (!api || !deps.secretStore || kind === 'local') {
       throw new AppErrorException('INTERNAL', 'Cloudflare integration not configured')
-    }
-    const token = await deps.secretStore.getToken()
-    if (!token) {
-      throw new AppErrorException('UNAUTHORIZED', 'Cloudflare token not configured')
-    }
-    const accountId = deps.store.get().account?.accountId
-    if (!accountId) {
-      throw new AppErrorException('UNAUTHORIZED', 'Cloudflare account not selected')
-    }
-
-    await removeDnsRecordsPointingAt(token, accountId, tunnel.cfTunnelId)
-    await deps.cloudflareApi.deleteTunnel(token, accountId, tunnel.cfTunnelId)
-    await deps.registry.remove(tunnel.id)
-  })
-
-  router.register('local.delete', async (input) => {
-    const tunnel = deps.registry.get(input.tunnelId)
-    if (tunnel.kind !== 'local' || !tunnel.cfTunnelId) {
-      throw new AppErrorException('VALIDATION', 'Tunnel is not a local tunnel')
-    }
-    await assertNotRunByService(tunnel)
-
-    if (deps.supervisor) {
-      const status = deps.supervisor.getStatus(tunnel.id)
-      if (status.state !== 'stopped') {
-        await deps.supervisor.stop(tunnel.id)
-      }
-    }
-
-    // 1. Delete the tunnel in Cloudflare first. If this fails, nothing local has been touched.
-    const token = deps.secretStore ? await deps.secretStore.getToken() : null
-    const accountId = deps.store.get().account?.accountId
-    if (token && accountId && deps.cloudflareApi) {
-      await removeDnsRecordsPointingAt(token, accountId, tunnel.cfTunnelId)
-      try {
-        await deps.cloudflareApi.deleteTunnel(token, accountId, tunnel.cfTunnelId)
-      } catch (err) {
-        // already gone in Cloudflare is fine; anything else (e.g. live connections) must stop us
-        if (!(err instanceof AppErrorException && err.code === 'NOT_FOUND')) throw err
-      }
-    } else if (deps.localConfigStore) {
-      await deps.localConfigStore.deleteTunnelViaCli(tunnel.cfTunnelId)
     } else {
-      throw new AppErrorException('INTERNAL', 'Cloudflare integration not configured')
+      throw new AppErrorException(
+        'UNAUTHORIZED',
+        token ? 'Cloudflare account not selected' : 'Cloudflare token not configured'
+      )
     }
+    try {
+      if (cleanup.files) {
+        await deps.localConfigStore?.deleteLocalFiles(tunnel)
+        cleanup.files = false
+      }
+      await deps.registry.remove(id)
+    } catch {
+      const stage = cleanup.files ? 'local files' : 'registry entry'
+      throw new AppErrorException(
+        'INTERNAL',
+        `Tunnel deleted. Could not remove the ${stage}. Check file permissions and retry Delete.`
+      )
+    }
+    pending.delete(cfTunnelId)
+  }
 
-    // 2. Then its own files, and 3. the entry in the app.
-    await deps.localConfigStore?.deleteLocalFiles(tunnel)
-    await deps.registry.remove(tunnel.id)
-  })
+  router.register('remote.delete', ({ tunnelId }) => deleteTunnel(tunnelId, 'remote'))
+  router.register('local.delete', ({ tunnelId }) => deleteTunnel(tunnelId, 'local'))
 
   router.register('binary.status', () => {
     return deps.binaryManager.status()
